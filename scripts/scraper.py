@@ -1,367 +1,411 @@
+#!/usr/bin/env python3
+"""
+Economic Calendar Scraper for Investing.com
+Version 2.0 - With timeout, error handling, and debug output
+"""
+
 import json
-import os
 import re
-import time
-from dataclasses import dataclass
-from datetime import datetime, timedelta, date
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-from urllib.parse import urljoin
 
-import requests
-from bs4 import BeautifulSoup
+try:
+    import requests
+    from bs4 import BeautifulSoup
+except ImportError as e:
+    print(f"ERROR: Missing dependency: {e}")
+    sys.exit(1)
 
+# Configuration
+DAYS_BACK = 7
+DAYS_AHEAD = 14
+DATA_DIR = Path(__file__).parent.parent / 'data'
+OUTPUT_FILE = DATA_DIR / 'calendar.json'
+STATUS_FILE = DATA_DIR / 'status.json'
 
-BASE_URL = "https://www.investing.com/economic-calendar/"
+# Timeout in seconds
+TIMEOUT = 30
 
+# Headers to look like a real browser
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'Cache-Control': 'no-cache',
+    'Pragma': 'no-cache',
+    'Sec-Ch-Ua': '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
+    'Sec-Ch-Ua-Mobile': '?0',
+    'Sec-Ch-Ua-Platform': '"Windows"',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-User': '?1',
+    'Upgrade-Insecure-Requests': '1',
+}
+
+# Country code mapping
 COUNTRY_MAP = {
-    'united states': 'USD', 'us': 'USD',
-    'euro zone': 'EUR', 'eurozone': 'EUR', 'germany': 'EUR', 'france': 'EUR',
-    'united kingdom': 'GBP', 'uk': 'GBP',
-    'japan': 'JPY', 'jp': 'JPY',
-    'australia': 'AUD', 'au': 'AUD',
-    'canada': 'CAD', 'ca': 'CAD',
-    'switzerland': 'CHF', 'ch': 'CHF',
-    'new zealand': 'NZD', 'nz': 'NZD',
-    'china': 'CNY', 'cn': 'CNY',
+    'united states': 'USD', 'us': 'USD', 'usa': 'USD', 'usd': 'USD', 'u.s.': 'USD',
+    'euro zone': 'EUR', 'eurozone': 'EUR', 'eu': 'EUR', 'eur': 'EUR', 'emu': 'EUR',
+    'germany': 'EUR', 'german': 'EUR', 'france': 'EUR', 'french': 'EUR',
+    'italy': 'EUR', 'italian': 'EUR', 'spain': 'EUR', 'spanish': 'EUR',
+    'netherlands': 'EUR', 'belgium': 'EUR', 'austria': 'EUR', 'portugal': 'EUR',
+    'greece': 'EUR', 'ireland': 'EUR', 'finland': 'EUR',
+    'united kingdom': 'GBP', 'uk': 'GBP', 'gbp': 'GBP', 'britain': 'GBP', 'british': 'GBP',
+    'japan': 'JPY', 'jp': 'JPY', 'jpy': 'JPY', 'japanese': 'JPY',
+    'australia': 'AUD', 'au': 'AUD', 'aud': 'AUD', 'australian': 'AUD',
+    'canada': 'CAD', 'ca': 'CAD', 'cad': 'CAD', 'canadian': 'CAD',
+    'switzerland': 'CHF', 'ch': 'CHF', 'chf': 'CHF', 'swiss': 'CHF',
+    'new zealand': 'NZD', 'nz': 'NZD', 'nzd': 'NZD',
+    'china': 'CNY', 'cn': 'CNY', 'cny': 'CNY', 'cnh': 'CNY', 'chinese': 'CNY',
 }
 
 
-def clean_value(text):
+def log(msg):
+    """Print with timestamp."""
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+
+def clean_text(text):
+    """Remove HTML entities and normalize whitespace."""
     if not text:
         return ''
     text = str(text)
-    text = text.replace('&nbsp;', '').replace('&#160;', '')
-    text = text.replace('\xa0', '').replace('\u00a0', '')
-    text = text.replace('&amp;', '&')
+    # Remove HTML entities
+    text = text.replace('&nbsp;', ' ').replace('&#160;', ' ')
+    text = text.replace('\xa0', ' ').replace('\u00a0', ' ')
+    text = text.replace('&amp;', '&').replace('&lt;', '<').replace('&gt;', '>')
+    text = text.replace('&quot;', '"').replace('&#39;', "'")
+    # Normalize whitespace
+    text = re.sub(r'\s+', ' ', text)
     return text.strip()
 
 
-MONTH_MAP = {
-    "january": 1,
-    "february": 2,
-    "march": 3,
-    "april": 4,
-    "may": 5,
-    "june": 6,
-    "july": 7,
-    "august": 8,
-    "september": 9,
-    "october": 10,
-    "november": 11,
-    "december": 12,
-}
+def clean_country(country):
+    """Normalize country to currency code."""
+    if not country:
+        return ''
+    country = clean_text(country).lower()
+    # Remove common suffixes
+    country = re.sub(r'\s*(zone|area)$', '', country)
+    # Map to currency code
+    mapped = COUNTRY_MAP.get(country)
+    if mapped:
+        return mapped
+    # Try first 3 chars uppercase
+    code = re.sub(r'[^a-z]', '', country)[:3].upper()
+    return code if len(code) == 3 else ''
 
 
-DATE_HEADER_RE = re.compile(
-    r"^(?P<dow>[A-Za-z]+),\s+(?P<mon>[A-Za-z]+)\s+(?P<day>\d{1,2}),\s+(?P<year>\d{4})$",
-    re.IGNORECASE,
-)
+def fetch_with_retry(url, max_retries=2):
+    """Fetch URL with retries and timeout."""
+    for attempt in range(max_retries + 1):
+        try:
+            log(f"Fetching {url} (attempt {attempt + 1})")
+            response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            log(f"Response: {response.status_code}, {len(response.text)} bytes")
+            
+            if response.status_code == 200:
+                return response.text
+            elif response.status_code == 403:
+                log("ERROR: 403 Forbidden - Investing.com blocked us")
+                return None
+            elif response.status_code == 503:
+                log("ERROR: 503 Service Unavailable - Try again later")
+                return None
+            else:
+                log(f"ERROR: HTTP {response.status_code}")
+                
+        except requests.exceptions.Timeout:
+            log(f"ERROR: Timeout after {TIMEOUT}s")
+        except requests.exceptions.ConnectionError as e:
+            log(f"ERROR: Connection failed: {e}")
+        except Exception as e:
+            log(f"ERROR: {type(e).__name__}: {e}")
+    
+    return None
 
 
-def normalize_country_key(country_name: str) -> str:
-    t = clean_value(country_name).lower()
-    t = re.sub(r"[^a-z\s]", " ", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
-
-
-def parse_date_header(text: str) -> Optional[date]:
-    t = clean_value(text)
-    m = DATE_HEADER_RE.match(t)
-    if not m:
-        return None
-    mon = MONTH_MAP.get(m.group("mon").lower())
-    if not mon:
-        return None
-    return date(int(m.group("year")), mon, int(m.group("day")))
-
-
-@dataclass(frozen=True)
-class CalendarEvent:
-    date_utc: str
-    currency: str
-    country: str
-    event: str
-    actual: str
-    forecast: str
-    previous: str
-    source_url: str
-
-    def to_dict(self) -> Dict[str, str]:
-        return {
-            "date_utc": self.date_utc,
-            "currency": self.currency,
-            "country": self.country,
-            "event": self.event,
-            "actual": self.actual,
-            "forecast": self.forecast,
-            "previous": self.previous,
-            "source_url": self.source_url,
-        }
-
-
-def _extract_country(tr: "BeautifulSoup") -> Tuple[str, str]:
-    flag_span = tr.select_one("span[role='img'][aria-label]")
-    country_name = clean_value(flag_span.get("aria-label", "")) if flag_span else ""
-    currency = COUNTRY_MAP.get(normalize_country_key(country_name), "")
-    return country_name, currency
-
-
-def _extract_event_name_and_url(tr) -> Tuple[str, str]:
-    a = tr.select_one("a[href*='/economic-calendar/']")
-    if a and a.get("href"):
-        event_name = clean_value(a.get_text(" ", strip=True))
-        href = clean_value(a.get("href"))
-        full_url = href if href.startswith("http") else urljoin(BASE_URL, href)
-        return event_name, full_url
-
-    # Fallback: sometimes holiday rows have no link; try to pick a "best" text.
-    candidates: List[str] = []
-    for el in tr.select("div, span"):
-        t = clean_value(el.get_text(" ", strip=True))
-        if not t:
+def parse_investing_html(html):
+    """Parse Investing.com economic calendar HTML."""
+    log("Parsing HTML...")
+    soup = BeautifulSoup(html, 'lxml')
+    events = []
+    
+    # Find calendar table
+    table = soup.find('table', {'id': 'economicCalendarData'})
+    if not table:
+        # Try alternative selectors
+        table = soup.find('table', class_='genTbl')
+        if not table:
+            log("WARNING: Could not find calendar table")
+            log(f"Page title: {soup.title.string if soup.title else 'No title'}")
+            # Save HTML for debugging
+            debug_file = DATA_DIR / 'debug_page.html'
+            with open(debug_file, 'w', encoding='utf-8') as f:
+                f.write(html[:50000])  # First 50KB
+            log(f"Saved debug HTML to {debug_file}")
+            return events
+    
+    log("Found calendar table")
+    current_date = None
+    row_count = 0
+    
+    for row in table.find_all('tr'):
+        row_count += 1
+        
+        # Check for date header
+        date_cell = row.find('td', class_='theDay')
+        if date_cell:
+            date_text = clean_text(date_cell.get_text())
+            try:
+                # Format: "Thursday, March 20, 2026"
+                current_date = datetime.strptime(date_text, '%A, %B %d, %Y').date()
+                log(f"Found date: {current_date}")
+            except ValueError:
+                try:
+                    # Try: "March 20, 2026"
+                    current_date = datetime.strptime(date_text, '%B %d, %Y').date()
+                except ValueError:
+                    pass
             continue
-        if t.lower() in {"act:", "cons:", "prev."}:
+        
+        # Check for event row
+        event_id = row.get('event_attr_id') or row.get('id', '')
+        row_classes = row.get('class', [])
+        
+        if not event_id and 'js-event-item' not in row_classes:
             continue
-        if t.lower() in {"holiday"}:
-            continue
-        # Ignore currency codes like "DE", "JP", "CN"
-        if len(t) <= 3 and t.isupper():
-            continue
-        if "act:" in t.lower() or "cons:" in t.lower() or "prev" in t.lower():
-            continue
-        candidates.append(t)
-
-    # Prefer the longest candidate (usually the event title).
-    candidates = sorted(candidates, key=lambda x: len(x), reverse=True)
-    event_name = candidates[0] if candidates else ""
-    return event_name, ""
-
-
-def _extract_impact_values(tr) -> Tuple[str, str, str]:
-    # Desktop layout usually uses 3 "align-end" columns.
-    tds = tr.select("td.datatable-v2_cell--align-end__BtDxO")
-    values: List[str] = []
-    for td in tds:
-        values.append(clean_value(td.get_text(" ", strip=True)))
-
-    actual = values[0] if len(values) >= 1 else ""
-    forecast = values[1] if len(values) >= 2 else ""
-    previous = values[2] if len(values) >= 3 else ""
-    return actual, forecast, previous
-
-
-def extract_events_from_html(html: str) -> List[CalendarEvent]:
-    soup = BeautifulSoup(html, "lxml")
-    events: List[CalendarEvent] = []
-
-    current_date: Optional[date] = None
-
-    # Iterate row-by-row to keep the date context.
-    for tr in soup.select("tr[id], tr"):
-        if not hasattr(tr, "get_text"):
-            continue
-
-        # Detect day header rows (e.g. "Friday, March 20, 2026")
-        row_text = clean_value(tr.get_text(" ", strip=True))
-        maybe_day = parse_date_header(row_text)
-        if maybe_day:
-            current_date = maybe_day
-            continue
-
-        if current_date is None:
-            continue
-
-        # Detect whether this row contains an event (link) or holiday label.
-        has_event_link = tr.select_one("a[href*='/economic-calendar/']") is not None
-        has_holiday_label = "Holiday" in row_text
-        if not (has_event_link or has_holiday_label):
-            continue
-
-        country_name, currency = _extract_country(tr)
-        if not country_name:
-            continue
-        event_name, source_url = _extract_event_name_and_url(tr)
-        if not event_name:
-            continue
-
-        actual, forecast, previous = _extract_impact_values(tr)
-
-        events.append(
-            CalendarEvent(
-                date_utc=current_date.isoformat(),
-                currency=currency,
-                country=country_name,
-                event=event_name,
-                actual=actual,
-                forecast=forecast,
-                previous=previous,
-                source_url=source_url,
+        
+        try:
+            # Time
+            time_cell = row.find('td', class_='time')
+            time_text = clean_text(time_cell.get_text()) if time_cell else ''
+            
+            # Country
+            flag_cell = row.find('td', class_='flagCur')
+            country = ''
+            if flag_cell:
+                flag_span = flag_cell.find('span')
+                if flag_span:
+                    country = flag_span.get('title', '') or flag_span.get_text()
+                else:
+                    country = flag_cell.get_text()
+            country = clean_country(country)
+            
+            if not country:
+                continue
+            
+            # Impact
+            impact = 'Low'
+            sentiment_cell = row.find('td', class_='sentiment')
+            if sentiment_cell:
+                bulls = sentiment_cell.find_all('i', class_='grayFullBullishIcon')
+                orange_bulls = sentiment_cell.find_all('i', class_='orangeFont')
+                all_bulls = len(bulls) + len(orange_bulls)
+                if all_bulls >= 3:
+                    impact = 'High'
+                elif all_bulls >= 2:
+                    impact = 'Medium'
+            
+            # Event title
+            event_cell = row.find('td', class_='event')
+            title = clean_text(event_cell.get_text()) if event_cell else ''
+            if not title:
+                continue
+            
+            # Values
+            actual = clean_text(row.find('td', class_='act').get_text()) if row.find('td', class_='act') else ''
+            forecast = clean_text(row.find('td', class_='fore').get_text()) if row.find('td', class_='fore') else ''
+            previous = clean_text(row.find('td', class_='prev').get_text()) if row.find('td', class_='prev') else ''
+            
+            # Build datetime
+            if not current_date:
+                current_date = datetime.now(timezone.utc).date()
+            
+            hour, minute = 0, 0
+            if time_text and ':' in time_text:
+                try:
+                    time_clean = re.sub(r'[^0-9:]', '', time_text)
+                    parts = time_clean.split(':')
+                    hour = int(parts[0]) % 24
+                    minute = int(parts[1]) if len(parts) > 1 else 0
+                except (ValueError, IndexError):
+                    pass
+            
+            event_dt = datetime.combine(
+                current_date,
+                datetime.min.time().replace(hour=hour, minute=minute),
+                tzinfo=timezone.utc
             )
-        )
-
+            
+            # Source ID
+            source_id = str(event_id) if event_id else f"{country}_{event_dt.isoformat()}_{hash(title) % 10000}"
+            
+            events.append({
+                'source_id': source_id,
+                'title': title,
+                'country': country,
+                'date': event_dt.isoformat(),
+                'impact': impact,
+                'forecast': forecast,
+                'previous': previous,
+                'actual': actual,
+            })
+            
+        except Exception as e:
+            log(f"Error parsing row: {e}")
+            continue
+    
+    log(f"Parsed {row_count} rows, found {len(events)} events")
     return events
 
 
-def update_status(status_path: Path, payload: Dict[str, object]) -> None:
-    status_path.parent.mkdir(parents=True, exist_ok=True)
-    with status_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+def fetch_investing():
+    """Fetch from Investing.com."""
+    url = 'https://www.investing.com/economic-calendar/'
+    html = fetch_with_retry(url)
+    
+    if not html:
+        log("Failed to fetch from Investing.com")
+        return []
+    
+    if '<table' not in html.lower():
+        log("WARNING: Response doesn't contain tables - might be blocked")
+        return []
+    
+    return parse_investing_html(html)
 
 
-def write_calendar(calendar_path: Path, events: List[CalendarEvent], updated_utc: str) -> None:
-    calendar_path.parent.mkdir(parents=True, exist_ok=True)
-    with_actual = sum(1 for e in events if e.actual and e.actual not in {"-", "—"})
-    data = {
-        "meta": {
-            "source": "InvestingCom",
-            "updated_utc": updated_utc,
-            "count": len(events),
-            "with_actual": with_actual,
+def fetch_alternative():
+    """Fetch from alternative source (ForexFactory or similar)."""
+    log("Trying alternative source...")
+    
+    # Try ForexFactory
+    url = 'https://www.forexfactory.com/calendar'
+    html = fetch_with_retry(url)
+    
+    if html and '<table' in html.lower():
+        log("Got ForexFactory HTML, parsing...")
+        # ForexFactory parsing would go here
+        # For now, return empty
+    
+    return []
+
+
+def load_existing():
+    """Load existing calendar data."""
+    if OUTPUT_FILE.exists():
+        try:
+            with open(OUTPUT_FILE) as f:
+                data = json.load(f)
+                return data.get('events', [])
+        except (json.JSONDecodeError, IOError) as e:
+            log(f"Error loading existing data: {e}")
+    return []
+
+
+def merge_events(existing, new_events):
+    """Merge new events with existing, preserving actuals."""
+    existing_map = {e['source_id']: e for e in existing}
+    
+    for event in new_events:
+        sid = event['source_id']
+        if sid in existing_map:
+            # Preserve actual if new is empty
+            if not event.get('actual') and existing_map[sid].get('actual'):
+                event['actual'] = existing_map[sid]['actual']
+        existing_map[sid] = event
+    
+    events = list(existing_map.values())
+    events.sort(key=lambda e: e['date'])
+    return events
+
+
+def save_data(events):
+    """Save calendar data."""
+    now = datetime.now(timezone.utc)
+    
+    # Ensure directory exists
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    
+    with_actual = sum(1 for e in events if e.get('actual'))
+    
+    # Main calendar
+    calendar_data = {
+        'meta': {
+            'source': 'InvestingCom',
+            'updated_utc': now.isoformat(),
+            'count': len(events),
+            'with_actual': with_actual,
         },
-        "events": [e.to_dict() for e in events],
+        'events': events
     }
-    with calendar_path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-def fetch_calendar_for_url(session: requests.Session, url: str, timeout_sec: int = 30) -> str:
-    resp = session.get(url, timeout=timeout_sec, allow_redirects=True)
-    resp.raise_for_status()
-    return resp.text
-
-
-def fetch_html_for_range(
-    session: requests.Session,
-    start_date: date,
-    end_date: date,
-    retry_sleep_sec: int = 60,
-) -> Optional[str]:
-    # Try range params first to reduce requests.
-    url_candidates = [
-        f"{BASE_URL}?from={start_date.isoformat()}&to={end_date.isoformat()}",
-        f"{BASE_URL}?fromDate={start_date.isoformat()}&toDate={end_date.isoformat()}",
-        f"{BASE_URL}?start={start_date.isoformat()}&end={end_date.isoformat()}",
-    ]
-
-    for url in url_candidates:
-        for attempt in range(3):
-            try:
-                html = fetch_calendar_for_url(session, url)
-                # Basic validation: ensure at least one relevant date header is present.
-                for d in (start_date, end_date):
-                    if d.strftime("%B") and d.isoformat() in html:
-                        return html
-                    if d.isoformat() in html:
-                        return html
-                return html
-            except requests.HTTPError as e:
-                status_code = getattr(e.response, "status_code", None)
-                if status_code == 429:
-                    time.sleep(retry_sleep_sec)
-                    continue
-                break
-            except Exception:
-                break
-
-    return None
-
-
-def fetch_html_for_single_date(
-    session: requests.Session,
-    target_date: date,
-    retry_sleep_sec: int = 60,
-) -> Optional[str]:
-    date_str = target_date.isoformat()
-    url_candidates = [
-        f"{BASE_URL}?day={date_str}",
-        f"{BASE_URL}?date={date_str}",
-        f"{BASE_URL}?calendar_date={date_str}",
-        BASE_URL,
-    ]
-
-    for url in url_candidates:
-        for attempt in range(3):
-            try:
-                html = fetch_calendar_for_url(session, url)
-                return html
-            except requests.HTTPError as e:
-                status_code = getattr(e.response, "status_code", None)
-                if status_code == 429:
-                    time.sleep(retry_sleep_sec)
-                    continue
-                break
-            except Exception:
-                break
-    return None
-
-
-def main() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    scripts_dir = repo_root / "scripts"
-    data_dir = repo_root / "data"
-    calendar_path = data_dir / "calendar.json"
-    status_path = data_dir / "status.json"
-
-    start_date = datetime.utcnow().date() - timedelta(days=7)
-    end_date = datetime.utcnow().date() + timedelta(days=14)
-
-    update_status(
-        status_path,
-        {
-            "status": "scraping",
-            "last_update": datetime.utcnow().isoformat(),
-            "events_total": 0,
-        },
-    )
-
-    session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": "Mozilla/5.0",
-            "Accept-Language": "en-US,en;q=0.9",
-        }
-    )
-
-    events_by_key: Dict[str, CalendarEvent] = {}
-
-    updated_utc = datetime.utcnow().isoformat()
-
-    html_range = fetch_html_for_range(session, start_date, end_date)
-    dates_seen = []
-    if html_range:
-        events = extract_events_from_html(html_range)
-        for e in events:
-            key = f"{e.date_utc}|{e.event}|{e.source_url}"
-            events_by_key[key] = e
-        dates_seen = sorted({e.date_utc for e in events_by_key.values()})
-
-    # If range params did not yield the required variety, fetch per day.
-    if len(events_by_key) == 0 or len(dates_seen) < 3:
-        for i in range((end_date - start_date).days + 1):
-            d = start_date + timedelta(days=i)
-            html_day = fetch_html_for_single_date(session, d)
-            if not html_day:
-                continue
-            events = extract_events_from_html(html_day)
-            for e in events:
-                key = f"{e.date_utc}|{e.event}|{e.source_url}"
-                events_by_key[key] = e
-
-            # Small delay to reduce 429 probability.
-            time.sleep(2)
-
-    all_events = sorted(events_by_key.values(), key=lambda x: (x.date_utc, x.event))
-    update_payload = {
-        "status": "success" if all_events else "success_no_events",
-        "last_update": updated_utc,
-        "events_total": len(all_events),
+    
+    with open(OUTPUT_FILE, 'w') as f:
+        json.dump(calendar_data, f, indent=2)
+    
+    # Status
+    pending = sum(1 for e in events if not e.get('actual') and e['date'] < now.isoformat())
+    status = {
+        'status': 'ok' if events else 'no_data',
+        'last_update': now.isoformat(),
+        'events_total': len(events),
+        'events_with_actual': with_actual,
+        'events_pending': pending,
     }
-    update_status(status_path, update_payload)
-    write_calendar(calendar_path, all_events, updated_utc)
+    
+    with open(STATUS_FILE, 'w') as f:
+        json.dump(status, f, indent=2)
+    
+    log(f"Saved {len(events)} events ({with_actual} with actuals)")
 
 
-if __name__ == "__main__":
+def main():
+    """Main entry point."""
+    log("=" * 50)
+    log("Economic Calendar Scraper v2.0")
+    log("=" * 50)
+    
+    # Try Investing.com first
+    events = fetch_investing()
+    
+    # If no events, try alternative
+    if not events:
+        log("No events from Investing.com, trying alternative...")
+        events = fetch_alternative()
+    
+    # If still no events, keep existing data
+    if not events:
+        log("No new events found")
+        existing = load_existing()
+        if existing:
+            log(f"Keeping {len(existing)} existing events")
+            # Update status to show we tried
+            STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(STATUS_FILE, 'w') as f:
+                json.dump({
+                    'status': 'fetch_failed',
+                    'last_attempt': datetime.now(timezone.utc).isoformat(),
+                    'events_total': len(existing),
+                    'error': 'Could not fetch new data'
+                }, f, indent=2)
+        return
+    
+    log(f"Fetched {len(events)} new events")
+    
+    # Merge with existing
+    existing = load_existing()
+    merged = merge_events(existing, events)
+    
+    # Save
+    save_data(merged)
+    
+    log("Done!")
+    log("=" * 50)
+
+
+if __name__ == '__main__':
     main()
-
