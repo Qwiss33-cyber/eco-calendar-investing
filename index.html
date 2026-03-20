@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Economic Calendar Status</title>
+    <style>
+      body {
+        font-family: Arial, Helvetica, sans-serif;
+        margin: 2rem;
+      }
+      pre {
+        background: #f6f8fa;
+        padding: 1rem;
+        border-radius: 8px;
+        overflow: auto;
+      }
+      .ok {
+        color: #0a7a0a;
+        font-weight: bold;
+      }
+      .err {
+        color: #b00020;
+        font-weight: bold;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Economic Calendar Status</h1>
+    <div id="statusLine">Loading...</div>
+    <pre id="statusJson">{}</pre>
+
+    <script>
+      async function loadStatus() {
+        const elLine = document.getElementById("statusLine");
+        const elJson = document.getElementById("statusJson");
+        try {
+          const res = await fetch("data/status.json?" + Date.now());
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          const data = await res.json();
+          elJson.textContent = JSON.stringify(data, null, 2);
+          const cls = data && data.status && data.status.toLowerCase().includes("success") ? "ok" : "err";
+          elLine.className = cls;
+          elLine.textContent = "status=" + (data.status || "unknown") + " last_update=" + (data.last_update || "");
+        } catch (e) {
+          elJson.textContent = JSON.stringify({ error: String(e) }, null, 2);
+          elLine.className = "err";
+          elLine.textContent = "Failed to load status";
+        }
+      }
+
+      loadStatus();
+      setInterval(loadStatus, 15000);
+    </script>
+  </body>
+</html>
